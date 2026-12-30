@@ -28,6 +28,60 @@ SYMBOLS = {
     "SOL": "SOL-PERP.HYPERLIQUID",
 }
 
+# Fallback qty_increment and min_qty per symbol (used if live fetch fails)
+FALLBACK_INCREMENTS = {
+    "ZEC-PERP.HYPERLIQUID": (Decimal("0.01"), Decimal("0.01")),
+    "BTC-PERP.HYPERLIQUID": (Decimal("0.00001"), Decimal("0.00001")),
+    "ETH-PERP.HYPERLIQUID": (Decimal("0.0001"), Decimal("0.0001")),
+    "SOL-PERP.HYPERLIQUID": (Decimal("0.01"), Decimal("0.01")),
+}
+
+# Cache for instrument increments: symbol -> (qty_increment, min_qty)
+_instrument_cache = {}
+
+
+def get_instrument_increment(api_base, api_key, symbol):
+    """Fetch qty_increment and min_qty for a symbol from predicted.gg API.
+    Returns (qty_increment, min_qty) as Decimals, or falls back to known values."""
+    if symbol in _instrument_cache:
+        return _instrument_cache[symbol]
+
+    import urllib.parse
+    url = f"{api_base}/v1/instruments/{urllib.parse.quote(symbol, safe='')}"
+    try:
+        out = run_curl(["-H", f"Authorization: Bearer {api_key}",
+                        "-H", "User-Agent: asep-zec-arus-bot/1.0", url])
+        data = json.loads(out)
+        qty_inc = Decimal(str(data["qty_increment"]))
+        min_qty = Decimal(str(data["min_qty"]))
+        _instrument_cache[symbol] = (qty_inc, min_qty)
+        return qty_inc, min_qty
+    except Exception as e:
+        print(f"[{symbol}] Failed to fetch instrument info: {e}, using fallback", file=sys.stderr)
+        fallback = FALLBACK_INCREMENTS.get(symbol)
+        if fallback:
+            _instrument_cache[symbol] = fallback
+            return fallback
+        # Ultimate fallback
+        default = (Decimal("0.00001"), Decimal("0.00001"))
+        _instrument_cache[symbol] = default
+        return default
+
+
+def floor_qty(qty, increment):
+    """Floor qty DOWN to a whole multiple of increment using Decimal arithmetic."""
+    d_qty = Decimal(str(qty))
+    d_inc = Decimal(str(increment))
+    # Floor division: (qty // increment) * increment
+    floored = (d_qty // d_inc) * d_inc
+    return floored
+
+
+def fmt_qty_decimal(d):
+    """Format a Decimal without trailing zeros or decimal point."""
+    s = format(d, "f")
+    return s.rstrip("0").rstrip(".") if "." in s else s
+
 COINS = {
     "ZEC": "ZEC",
     "BTC": "BTC",
@@ -128,6 +182,16 @@ def fmt_qty(qty):
     d = Decimal(str(qty)).quantize(Decimal("0.000001"), rounding=ROUND_DOWN)
     s = format(d, "f")
     return s.rstrip("0").rstrip(".") if "." in s else s
+
+
+def prepare_order_qty(api_base, api_key, symbol, raw_qty):
+    """Prepare order quantity: floor to increment, validate against min_qty.
+    Returns (qty_str, error_msg). If error_msg is not None, order should be skipped."""
+    increment, min_qty = get_instrument_increment(api_base, api_key, symbol)
+    floored = floor_qty(raw_qty, increment)
+    if floored < min_qty or floored == 0:
+        return None, f"floored qty {fmt_qty_decimal(floored)} < min_qty {fmt_qty_decimal(min_qty)} or zero, skipping"
+    return fmt_qty_decimal(floored), None
 
 def read_seq(seq_file):
     try:
@@ -264,9 +328,12 @@ def main():
 
         if is_full_close or is_normal_order:
             side = "buy" if delta > 0 else "sell"
-            qty = abs(delta) / price
-            qty_str = fmt_qty(qty)
-            planned_orders.append((leg, symbol, side, qty_str, price, delta))
+            raw_qty = abs(delta) / price
+            qty_str, error = prepare_order_qty(api_base, api_key, symbol, raw_qty)
+            if error:
+                print(f"[{leg}] {error}", file=sys.stderr)
+            else:
+                planned_orders.append((leg, symbol, side, qty_str, price, delta))
 
     # Assert sum of absolute TARGET notionals <= applicable gross cap (allow $1 rounding slack)
     target_gross = sum(abs(results[leg]["target_usd"]) for leg in CAPS if "target_usd" in results.get(leg, {}))
@@ -295,7 +362,19 @@ def main():
         cid = f"mf1.{commit8}.{seq}"
         try:
             resp = place_order(api_base, api_key, cid, symbol, side, qty_str, price)
-            status = resp.get("order", {}).get("status", "unknown")
+            order_obj = resp.get("order")
+            if order_obj is None:
+                # Refusal - surface the error details
+                code = resp.get("code", "unknown")
+                message = resp.get("message", "no message")
+                details = resp.get("details", {})
+                reason = details.get("reason") if isinstance(details, dict) else None
+                if reason:
+                    print(f"[{leg}] ORDER REFUSED: code={code} message={message} reason={reason}", file=sys.stderr)
+                else:
+                    print(f"[{leg}] ORDER REFUSED: code={code} message={message}", file=sys.stderr)
+                continue
+            status = order_obj.get("status", "unknown")
             print(f"[{leg}] {side} {qty_str} {symbol} @ ${price:.4f} -> {cid} [{status}]")
         except Exception as e:
             print(f"[{leg}] Order failed: {e}", file=sys.stderr)
