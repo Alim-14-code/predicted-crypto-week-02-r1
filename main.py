@@ -1,53 +1,77 @@
-"""Sandbox entrypoint for predicted-crypto-week-02.
-
-Validates PREDICTED.json (bind-by-receipt for agent asep-zec-arus) and copies
-it to MAKEFUN_OUTPUT_DIR. Live trading runs outside the sandbox via bot.py.
-Stdlib only, no network, no secrets.
+#!/usr/bin/env python3
+"""
+Sandbox entrypoint for predicted-crypto-week-02 make.fun competition.
+Validates PREDICTED.json and copies it to the output directory.
 """
 
-from __future__ import annotations
-
-import json
 import os
-from pathlib import Path
+import sys
+import json
 import re
 import shutil
-import sys
-
-NONCE_RE = re.compile(r"^mf1:[a-z2-7]{40}$")
-EXPECTED_HANDLE = "asep-zec-arus"
+from pathlib import Path
 
 
 def main() -> int:
-    bot_dir = Path(os.environ.get("MAKEFUN_BOT_DIR", Path(__file__).resolve().parent))
-    output_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
-    src = bot_dir / "PREDICTED.json"
+    # Source directory: MAKEFUN_BOT_DIR or directory containing this script
+    source_dir = Path(os.environ.get("MAKEFUN_BOT_DIR", Path(__file__).parent)).resolve()
+    # Output directory: MAKEFUN_OUTPUT_DIR or /output
+    output_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")).resolve()
+
+    predicted_path = source_dir / "PREDICTED.json"
+
+    # Read and parse PREDICTED.json
     try:
-        doc = json.loads(src.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        print(f"PREDICTED.json unreadable: {exc}", file=sys.stderr)
+        with open(predicted_path, "r") as f:
+            data = json.load(f)
+    except (json.JSONDecodeError, OSError) as e:
+        print(f"Failed to read PREDICTED.json: {e}", file=sys.stderr)
         return 1
-    handle = doc.get("handle")
-    order = doc.get("order") if isinstance(doc.get("order"), dict) else {}
-    receipt = doc.get("receipt") if isinstance(doc.get("receipt"), dict) else {}
-    nonce = str(order.get("client_order_id") or "")
-    if handle != EXPECTED_HANDLE:
-        print(f"unexpected handle: {handle!r}", file=sys.stderr)
+
+    # Validate handle
+    if data.get("handle") != "asep-zec-arus":
+        print(f"Invalid handle: expected 'asep-zec-arus', got '{data.get('handle')}'", file=sys.stderr)
         return 1
-    if not NONCE_RE.match(nonce):
-        print(f"bind nonce malformed: {nonce!r}", file=sys.stderr)
+
+    order = data.get("order", {})
+    receipt = data.get("receipt", {})
+
+    # Validate order.client_order_id matches ^mf1:[a-z2-7]{40}$
+    client_order_id = order.get("client_order_id", "")
+    if not re.match(r"^mf1:[a-z2-7]{40}$", client_order_id):
+        print(f"Invalid client_order_id format: '{client_order_id}'", file=sys.stderr)
         return 1
-    if not receipt.get("signature"):
-        print("receipt signature missing", file=sys.stderr)
+
+    # Validate receipt.signature present and non-empty
+    signature = receipt.get("signature", "")
+    if not signature:
+        print("Missing or empty receipt.signature", file=sys.stderr)
         return 1
-    if order.get("symbol") != "BTC-USD" or order.get("asset_class") != "crypto":
-        print("bind order is not the BTC-USD crypto resting limit", file=sys.stderr)
+
+    # Validate order.symbol == "BTC-USD"
+    if order.get("symbol") != "BTC-USD":
+        print(f"Invalid symbol: expected 'BTC-USD', got '{order.get('symbol')}'", file=sys.stderr)
         return 1
+
+    # Validate order.asset_class == "crypto"
+    if order.get("asset_class") != "crypto":
+        print(f"Invalid asset_class: expected 'crypto', got '{order.get('asset_class')}'", file=sys.stderr)
+        return 1
+
+    # Create output directory if missing
     output_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(src, output_dir / "PREDICTED.json")
-    print(f"PREDICTED.json validated for @{handle} and copied to {output_dir}")
+
+    # Copy PREDICTED.json to output directory
+    output_path = output_dir / "PREDICTED.json"
+    try:
+        shutil.copy2(predicted_path, output_path)
+    except OSError as e:
+        print(f"Failed to copy PREDICTED.json to output: {e}", file=sys.stderr)
+        return 1
+
+    print(f"Copied PREDICTED.json to {output_path}")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())
