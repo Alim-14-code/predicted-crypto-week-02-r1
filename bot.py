@@ -88,17 +88,13 @@ def blended_momentum(closes):
 def target_notional(momentum, cap_usd):
     if abs(momentum) <= DEADBAND:
         return 0.0
-    signed = 1.0 if momentum > 0 else -1.0
-    mag = abs(momentum) - DEADBAND
-    sized = cap_usd * (1 - (1 - mag / TANH_SCALE) / (1 + mag / TANH_SCALE)) if mag > 0 else 0.0
-    # Using tanh approximation: tanh(x) = (e^x - e^-x) / (e^x + e^-x)
-    # But simpler: cap * tanh((abs(mom) - deadband) / scale)
     import math
+    mag = abs(momentum) - DEADBAND
     sized = cap_usd * math.tanh(mag / TANH_SCALE)
-    result = signed * sized
-    if 0 < abs(result) < MIN_ORDER_USD:
-        return 0.0
-    return max(-cap_usd, min(cap_usd, result))
+    signed = 1.0 if momentum > 0 else -1.0
+    # Floor up to MIN_ORDER_USD, never above cap
+    result = signed * min(cap_usd, max(sized, MIN_ORDER_USD))
+    return result
 
 def get_equity(api_base, api_key):
     url = f"{api_base}/v1/account"
@@ -212,7 +208,6 @@ def main():
     # Get latest prices and compute targets
     results = {}
     planned_orders = []
-    total_gross = 0.0
 
     for leg in CAPS:
         symbol = SYMBOLS[leg]
@@ -230,8 +225,10 @@ def main():
 
         target = target_notional(mom, cap_usd)
 
-        # Apply brakes
-        if equity < EQUITY_BRAKE_NO_NEW:
+        # Apply brakes: close-all/flatten FIRST, then no-new-risk
+        if equity < EQUITY_BRAKE_CLOSE or equity > EQUITY_BRAKE_FLATTEN:
+            target = 0.0
+        elif equity < EQUITY_BRAKE_NO_NEW:
             # No new risk: can only hold or shrink toward zero, never grow, never flip, never open from flat
             current_qty = positions.get(symbol, 0.0)
             current_notional = current_qty * price
@@ -243,8 +240,6 @@ def main():
                 target = 0.0  # Never flip
             elif abs(target) > abs(current_notional):
                 target = current_notional  # Never grow
-        elif equity < EQUITY_BRAKE_CLOSE or equity > EQUITY_BRAKE_FLATTEN:
-            target = 0.0
 
         if mode == "close":
             target = 0.0
@@ -262,15 +257,20 @@ def main():
             "cap_usd": cap_usd,
         }
 
-        if abs(delta) >= DRIFT_THRESHOLD and abs(delta) >= MIN_ORDER_USD:
+        # Full close (target 0, current nonzero, |delta| >= CLOSE_THRESHOLD) always planned
+        is_full_close = (target == 0.0 and current_notional != 0.0 and abs(delta) >= CLOSE_THRESHOLD)
+        # Normal order: |delta| >= DRIFT_THRESHOLD and |delta| >= MIN_ORDER_USD
+        is_normal_order = (abs(delta) >= DRIFT_THRESHOLD and abs(delta) >= MIN_ORDER_USD)
+
+        if is_full_close or is_normal_order:
             side = "buy" if delta > 0 else "sell"
             qty = abs(delta) / price
             qty_str = fmt_qty(qty)
             planned_orders.append((leg, symbol, side, qty_str, price, delta))
-            total_gross += abs(delta)
 
-    # Assert planned gross <= applicable gross cap (allow $1 rounding slack)
-    assert total_gross <= equity * gross_cap_frac + 1.0, f"Planned gross ${total_gross:.2f} > cap ${equity * gross_cap_frac:.2f}"
+    # Assert sum of absolute TARGET notionals <= applicable gross cap (allow $1 rounding slack)
+    target_gross = sum(abs(results[leg]["target_usd"]) for leg in CAPS if "target_usd" in results.get(leg, {}))
+    assert target_gross <= equity * gross_cap_frac + 1.0, f"Target gross ${target_gross:.2f} > cap ${equity * gross_cap_frac:.2f}"
 
     # Print summary
     print(f"Equity: ${equity:.2f}")
@@ -281,7 +281,7 @@ def main():
             print(f"  {leg}: ERROR - {r['error']}")
         else:
             print(f"  {leg}: px=${r['price']:.4f} mom={r['momentum']:.6f} cur=${r['current_usd']:.2f} tgt=${r['target_usd']:.2f} dlt=${r['delta_usd']:.2f}")
-    print(f"Planned gross: ${total_gross:.2f}")
+    print(f"Planned gross: ${target_gross:.2f}")
 
     if mode == "dry":
         print("DRY RUN - no orders placed")
